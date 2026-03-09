@@ -34,14 +34,25 @@ const configured = Object.values(FIREBASE_CONFIG).every(v => !String(v).startsWi
 let db, boardRef, topicRef;
 
 const USER_COLORS = ['#E53E3E','#D69E2E','#38A169','#3182CE','#805AD5','#DD6B20','#319795'];
-const myColor   = USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)];
-const myInitial = String.fromCharCode(65 + Math.floor(Math.random() * 26));
+let myColor   = USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)];
+let myName    = '';
+let myInitial = '';
 
 let dragKey = null;
 
 window.addEventListener('DOMContentLoaded', () => {
   if (!configured) { document.getElementById('setup-overlay').style.display = 'flex'; return; }
   document.getElementById('setup-overlay').style.display = 'none';
+  document.getElementById('name-overlay').style.display = 'flex';
+  document.getElementById('name-input').addEventListener('keydown', e => { if(e.key==='Enter') joinBoard(); });
+});
+
+window.joinBoard = function() {
+  const val = document.getElementById('name-input').value.trim();
+  if (!val) { document.getElementById('name-input').style.borderColor='#E53E3E'; return; }
+  myName    = val;
+  myInitial = val.slice(0,2).toUpperCase();
+  document.getElementById('name-overlay').style.display = 'none';
   document.getElementById('app').style.display = 'block';
 
   const app = initializeApp(FIREBASE_CONFIG);
@@ -49,7 +60,6 @@ window.addEventListener('DOMContentLoaded', () => {
   boardRef  = ref(db, 'board/cards');
   topicRef  = ref(db, 'board/topic');
 
-  // Sync topic field
   onValue(topicRef, snap => {
     const inp = document.getElementById('session-input');
     if (document.activeElement !== inp) inp.value = snap.val() || '';
@@ -58,10 +68,8 @@ window.addEventListener('DOMContentLoaded', () => {
     update(ref(db, 'board'), { topic: e.target.value });
   });
 
-  // Sync cards
   onValue(boardRef, snap => renderAll(snap.val() || {}));
 
-  // Drop zones
   COLS.forEach(col => {
     const c = document.getElementById('cards-' + col);
     c.addEventListener('dragover',  e => onDragOver(e, col));
@@ -72,7 +80,8 @@ window.addEventListener('DOMContentLoaded', () => {
   const dot = document.getElementById('user-dot');
   dot.style.background = myColor;
   dot.textContent = myInitial;
-});
+  dot.title = myName;
+};
 
 // ── Render ────────────────────────────────────────────────────────
 function renderAll(data) {
@@ -118,7 +127,7 @@ function appendCard(container, key, card) {
     </div>
     <textarea class="card-text" rows="3" placeholder="Type your idea...">${card.text || ''}</textarea>
     <div class="card-footer">
-      <span class="card-author" style="background:${card.color||'#999'}">${card.initial||'?'}</span>
+      <span class="card-author" style="background:${card.color||'#999'}" title="${card.name||card.initial||'?'}">${card.initial||'?'}</span>
       <button class="card-delete" onclick="deleteCard(event)">✕ remove</button>
     </div>`;
   container.appendChild(el);
@@ -138,7 +147,7 @@ function appendCard(container, key, card) {
 
 // ── Public API ────────────────────────────────────────────────────
 window.addCard = function(col) {
-  push(ref(db,'board/cards'), { col, text:'', color:myColor, initial:myInitial, order:Date.now() })
+  push(ref(db,'board/cards'), { col, text:'', color:myColor, initial:myInitial, name:myName, order:Date.now() })
     .then(r => setTimeout(() => document.querySelector(`.card[data-key="${r.key}"] .card-text`)?.focus(), 200));
 };
 
@@ -238,6 +247,34 @@ function maybeShowEmpty(col) {
   --risk:#FDEEED;      --risk-b:#C93030;     --risk-h:#801A1A;     --risk-tag:#F9C8C5;
 }
 body { font-family:'DM Sans',sans-serif; background:var(--bg); color:var(--ink); min-height:100vh; }
+
+/* ── NAME OVERLAY ── */
+#name-overlay {
+  position:fixed; inset:0; background:rgba(15,23,42,0.85);
+  display:none; align-items:center; justify-content:center; z-index:998;
+  backdrop-filter:blur(4px);
+}
+.name-box {
+  background:#1E293B; border-radius:16px; padding:40px 44px;
+  max-width:400px; width:100%; border:1px solid #334155; text-align:center;
+}
+.name-box h2 { font-family:'Instrument Serif',serif; font-size:1.6rem; color:#fff; margin-bottom:8px; }
+.name-box p  { color:#94A3B8; font-size:0.86rem; margin-bottom:24px; }
+#name-input {
+  width:100%; padding:11px 16px; border-radius:8px;
+  border:1.5px solid #334155; background:#0F172A; color:#fff;
+  font-size:1rem; font-family:'DM Sans',sans-serif; outline:none;
+  margin-bottom:14px; text-align:center; letter-spacing:0.02em;
+  transition:border-color 0.15s;
+}
+#name-input:focus { border-color:#3B82F6; }
+#name-input::placeholder { color:#475569; }
+.name-join-btn {
+  width:100%; padding:11px; border-radius:8px; border:none;
+  background:#3B82F6; color:#fff; font-size:0.95rem; font-weight:600;
+  font-family:'DM Sans',sans-serif; cursor:pointer; transition:background 0.15s;
+}
+.name-join-btn:hover { background:#2563EB; }
 
 /* ── SETUP OVERLAY ── */
 #setup-overlay {
@@ -370,6 +407,16 @@ header {
       };
     </div>
     <p class="setup-note">Once configured, anyone who opens this file while connected to the internet will see and edit the same live board in real time.</p>
+  </div>
+</div>
+
+<!-- NAME PROMPT -->
+<div id="name-overlay">
+  <div class="name-box">
+    <h2>Welcome 👋</h2>
+    <p>Enter your name or nickname so your team knows who's adding ideas.</p>
+    <input id="name-input" type="text" placeholder="Your name or nickname" maxlength="20" autofocus />
+    <button class="name-join-btn" onclick="joinBoard()">Join the board →</button>
   </div>
 </div>
 
