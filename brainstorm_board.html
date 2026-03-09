@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Team Brainstorm Board</title>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getDatabase, ref, push, onValue, remove, update }
+  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+
+// ─────────────────────────────────────────────────────────────────
+//  STEP 1 — Paste your Firebase config here
+//  Go to console.firebase.google.com → New project → Realtime Database
+//  → Create database (test mode) → Project settings → Your apps → </> Web
+//  Copy the firebaseConfig object and replace the values below.
+// ─────────────────────────────────────────────────────────────────
+const FIREBASE_CONFIG = {
+  apiKey:            "AIzaSyDWEQDFgFpQGERFIYLIPErU6eJqIzRyCvw",
+  authDomain:        "problem-solving-87f7c.firebaseapp.com",
+  databaseURL:       "https://problem-solving-87f7c-default-rtdb.firebaseio.com",
+  projectId:         "problem-solving-87f7c",
+  storageBucket:     "problem-solving-87f7c.firebasestorage.app",
+  messagingSenderId: "867262014952",
+  appId:             "1:867262014952:web:2e81ebaf2f811f0709b05d",
+};
+// ─────────────────────────────────────────────────────────────────
+
+const COLS = ['problem','solution','effort','cost','risk'];
+const configured = Object.values(FIREBASE_CONFIG).every(v => !String(v).startsWith('PASTE'));
+
+let db, boardRef, topicRef;
+
+const USER_COLORS = ['#E53E3E','#D69E2E','#38A169','#3182CE','#805AD5','#DD6B20','#319795'];
+const myColor   = USER_COLORS[Math.floor(Math.random() * USER_COLORS.length)];
+const myInitial = String.fromCharCode(65 + Math.floor(Math.random() * 26));
+
+let dragKey = null;
+
+window.addEventListener('DOMContentLoaded', () => {
+  if (!configured) { document.getElementById('setup-overlay').style.display = 'flex'; return; }
+  document.getElementById('setup-overlay').style.display = 'none';
+  document.getElementById('app').style.display = 'block';
+
+  const app = initializeApp(FIREBASE_CONFIG);
+  db        = getDatabase(app);
+  boardRef  = ref(db, 'board/cards');
+  topicRef  = ref(db, 'board/topic');
+
+  // Sync topic field
+  onValue(topicRef, snap => {
+    const inp = document.getElementById('session-input');
+    if (document.activeElement !== inp) inp.value = snap.val() || '';
+  });
+  document.getElementById('session-input').addEventListener('input', e => {
+    update(ref(db, 'board'), { topic: e.target.value });
+  });
+
+  // Sync cards
+  onValue(boardRef, snap => renderAll(snap.val() || {}));
+
+  // Drop zones
+  COLS.forEach(col => {
+    const c = document.getElementById('cards-' + col);
+    c.addEventListener('dragover',  e => onDragOver(e, col));
+    c.addEventListener('dragleave', e => onDragLeave(e, col));
+    c.addEventListener('drop',      e => onDrop(e, col));
+  });
+
+  const dot = document.getElementById('user-dot');
+  dot.style.background = myColor;
+  dot.textContent = myInitial;
+});
+
+// ── Render ────────────────────────────────────────────────────────
+function renderAll(data) {
+  COLS.forEach(col => {
+    const container = document.getElementById('cards-' + col);
+    const existing  = {};
+    container.querySelectorAll('.card[data-key]').forEach(c => existing[c.dataset.key] = c);
+
+    const colCards = Object.entries(data)
+      .filter(([, v]) => v.col === col)
+      .sort((a, b) => (a[1].order ?? 0) - (b[1].order ?? 0));
+
+    // Remove deleted
+    Object.keys(existing).forEach(k => { if (!data[k]) existing[k].remove(); });
+
+    // Add / update
+    colCards.forEach(([key, card]) => {
+      if (existing[key]) {
+        const ta = existing[key].querySelector('.card-text');
+        if (document.activeElement !== ta) ta.value = card.text || '';
+      } else {
+        appendCard(container, key, card);
+      }
+    });
+
+    updateCount(col);
+    maybeShowEmpty(col);
+  });
+}
+
+function appendCard(container, key, card) {
+  container.querySelector('.empty-state')?.remove();
+
+  const el = document.createElement('div');
+  el.className   = 'card';
+  el.dataset.key = key;
+  el.dataset.col = card.col;
+  el.draggable   = true;
+  el.innerHTML = `
+    <div class="drag-handle">
+      <div class="drag-dots"><span></span><span></span><span></span><span></span><span></span><span></span></div>
+      <div class="card-bar"></div>
+    </div>
+    <textarea class="card-text" rows="3" placeholder="Type your idea...">${card.text || ''}</textarea>
+    <div class="card-footer">
+      <span class="card-author" style="background:${card.color||'#999'}">${card.initial||'?'}</span>
+      <button class="card-delete" onclick="deleteCard(event)">✕ remove</button>
+    </div>`;
+  container.appendChild(el);
+
+  const ta = el.querySelector('.card-text');
+  autoResize(ta);
+  ta.addEventListener('input', () => { autoResize(ta); update(ref(db,'board/cards/'+key),{text:ta.value}); });
+  ta.addEventListener('keydown', e => { if(e.key==='Enter'&&e.shiftKey){e.preventDefault();addCard(card.col);} });
+
+  el.addEventListener('dragstart', e => {
+    dragKey = key;
+    setTimeout(() => el.classList.add('dragging'), 0);
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  el.addEventListener('dragend', () => { el.classList.remove('dragging'); clearIndicators(); });
+}
+
+// ── Public API ────────────────────────────────────────────────────
+window.addCard = function(col) {
+  push(ref(db,'board/cards'), { col, text:'', color:myColor, initial:myInitial, order:Date.now() })
+    .then(r => setTimeout(() => document.querySelector(`.card[data-key="${r.key}"] .card-text`)?.focus(), 200));
+};
+
+window.deleteCard = function(e) {
+  const card = e.target.closest('.card');
+  card.style.cssText += 'opacity:0;transform:scale(0.95);transition:all 0.15s';
+  setTimeout(() => remove(ref(db,'board/cards/'+card.dataset.key)), 150);
+};
+
+window.clearAll = function() {
+  if (!confirm('Clear all cards for everyone?')) return;
+  remove(boardRef);
+};
+
+// ── Drag & Drop ───────────────────────────────────────────────────
+function onDragOver(e, col) {
+  if (!dragKey) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  clearIndicators();
+  const container = document.getElementById('cards-' + col);
+  const cards = [...container.querySelectorAll('.card:not(.dragging)')];
+  if (!cards.length) { container.classList.add('drag-over-empty'); return; }
+  let placed = false;
+  for (const c of cards) {
+    const mid = c.getBoundingClientRect().top + c.getBoundingClientRect().height / 2;
+    if (e.clientY < mid) { container.insertBefore(mkInd(), c); placed = true; break; }
+  }
+  if (!placed) container.appendChild(mkInd());
+}
+
+function onDragLeave(e, col) {
+  const c = document.getElementById('cards-' + col);
+  if (!c.contains(e.relatedTarget)) { clearIndicators(); c.classList.remove('drag-over-empty'); }
+}
+
+function onDrop(e, col) {
+  e.preventDefault();
+  if (!dragKey) return;
+  clearIndicators();
+  const container = document.getElementById('cards-' + col);
+  container.classList.remove('drag-over-empty');
+
+  const cards = [...container.querySelectorAll('.card:not(.dragging)')];
+  const ind   = container.querySelector('.drop-indicator');
+  let insertIndex = cards.length;
+  if (ind) {
+    for (let i = 0; i < cards.length; i++) {
+      if (ind.compareDocumentPosition(cards[i]) & Node.DOCUMENT_POSITION_FOLLOWING) { insertIndex = i; break; }
+    }
+    ind.remove();
+  }
+
+  const updates = {};
+  cards.forEach((c, i) => { updates[`board/cards/${c.dataset.key}/order`] = (i < insertIndex ? i : i+1) * 1000; });
+  updates[`board/cards/${dragKey}/col`]   = col;
+  updates[`board/cards/${dragKey}/order`] = insertIndex * 1000 - 500;
+  update(ref(db), updates);
+  dragKey = null;
+}
+
+function mkInd() { const d=document.createElement('div'); d.className='drop-indicator'; return d; }
+function clearIndicators() {
+  document.querySelectorAll('.drop-indicator').forEach(el=>el.remove());
+  document.querySelectorAll('.drag-over-empty').forEach(el=>el.classList.remove('drag-over-empty'));
+}
+
+// ── Helpers ───────────────────────────────────────────────────────
+function autoResize(ta) { ta.style.height='auto'; ta.style.height=ta.scrollHeight+'px'; }
+function updateCount(col) {
+  const n = document.querySelectorAll(`.card[data-col="${col}"]`).length;
+  document.getElementById('count-'+col).textContent = n===1?'1 card':n+' cards';
+}
+function maybeShowEmpty(col) {
+  const c = document.getElementById('cards-'+col);
+  const hasCards = c.querySelector('.card');
+  const hasEmpty = c.querySelector('.empty-state');
+  if (!hasCards && !hasEmpty) {
+    const el = document.createElement('div');
+    el.className = 'empty-state';
+    el.textContent = 'No ideas yet — click "+ Add idea" to start';
+    c.appendChild(el);
+  }
+  if (hasCards && hasEmpty) hasEmpty.remove();
+}
+</script>
+
+<style>
+*, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+:root {
+  --bg:#F7F4EF; --surface:#FFFFFF; --ink:#1A1A1A;
+  --ink-soft:#6B6560; --ink-faint:#B0AAA3; --border:#E2DDD7;
+  --problem:#E8F0FB;   --problem-b:#2A5FC9;  --problem-h:#1A3A80;  --problem-tag:#D0E1FF;
+  --solution:#EAF7ED;  --solution-b:#2A9148; --solution-h:#1A6030; --solution-tag:#C5EED0;
+  --effort:#FDF3E8;    --effort-b:#D4760D;   --effort-h:#8A4A05;   --effort-tag:#FCDDB0;
+  --cost:#FDF0F8;      --cost-b:#B030A0;     --cost-h:#721068;     --cost-tag:#F5C5EE;
+  --risk:#FDEEED;      --risk-b:#C93030;     --risk-h:#801A1A;     --risk-tag:#F9C8C5;
+}
+body { font-family:'DM Sans',sans-serif; background:var(--bg); color:var(--ink); min-height:100vh; }
+
+/* ── SETUP OVERLAY ── */
+#setup-overlay {
+  position:fixed; inset:0; background:#0F172A;
+  display:none; align-items:center; justify-content:center; z-index:999; padding:24px;
+}
+.setup-box {
+  background:#1E293B; border-radius:16px; padding:40px 44px;
+  max-width:640px; width:100%; border:1px solid #334155;
+}
+.setup-box h1 { font-family:'Instrument Serif',serif; font-size:1.8rem; color:#fff; margin-bottom:8px; }
+.setup-sub  { color:#94A3B8; font-size:0.88rem; margin-bottom:28px; line-height:1.6; }
+.setup-steps { counter-reset:steps; list-style:none; margin-bottom:28px; display:flex; flex-direction:column; gap:14px; }
+.setup-steps li {
+  counter-increment:steps; display:flex; gap:14px; align-items:flex-start;
+  color:#CBD5E1; font-size:0.86rem; line-height:1.6;
+}
+.setup-steps li::before {
+  content:counter(steps); min-width:26px; height:26px; border-radius:50%;
+  background:#3B82F6; color:#fff; font-size:0.78rem; font-weight:700;
+  display:flex; align-items:center; justify-content:center; flex-shrink:0; margin-top:1px;
+}
+.setup-steps li a { color:#60A5FA; }
+.setup-steps li code { background:#0F172A; padding:2px 7px; border-radius:4px; font-size:0.8rem; color:#93C5FD; font-family:monospace; }
+.setup-code {
+  background:#0F172A; border:1px solid #334155; border-radius:8px;
+  padding:14px 18px; color:#7DD3FC; font-family:monospace; font-size:0.8rem;
+  line-height:1.9; margin-bottom:18px;
+}
+.setup-note { color:#64748B; font-size:0.76rem; font-style:italic; }
+
+/* ── HEADER ── */
+#app { display:none; }
+header {
+  background:var(--ink); color:#fff; padding:13px 26px;
+  display:flex; align-items:center; justify-content:space-between;
+  position:sticky; top:0; z-index:100; box-shadow:0 2px 12px rgba(0,0,0,0.18);
+}
+.header-left { display:flex; align-items:baseline; gap:12px; }
+.header-title { font-family:'Instrument Serif',serif; font-size:1.4rem; color:#fff; }
+.header-subtitle { font-size:0.72rem; color:#777; letter-spacing:0.05em; text-transform:uppercase; }
+.header-right { display:flex; align-items:center; gap:10px; }
+.live-badge { display:flex; align-items:center; gap:6px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:20px; padding:3px 10px; }
+.live-pulse { width:7px; height:7px; border-radius:50%; background:#4ADE80; animation:pulse 2s infinite; }
+@keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.5;transform:scale(0.85)} }
+.live-text { font-size:0.68rem; color:#aaa; letter-spacing:0.05em; }
+.session-label { font-size:0.72rem; color:#888; text-transform:uppercase; letter-spacing:0.06em; }
+#session-input {
+  background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15);
+  border-radius:6px; color:#fff; font-size:0.84rem; padding:5px 10px;
+  font-family:'DM Sans',sans-serif; width:210px; outline:none;
+}
+#session-input::placeholder { color:#555; }
+#session-input:focus { border-color:rgba(255,255,255,0.4); }
+#user-dot { width:27px; height:27px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-size:0.68rem; font-weight:700; color:#fff; }
+.btn-clear { background:transparent; border:1px solid rgba(255,255,255,0.18); border-radius:6px; color:#888; font-size:0.74rem; padding:5px 11px; cursor:pointer; font-family:'DM Sans',sans-serif; transition:all 0.15s; }
+.btn-clear:hover { border-color:#fff; color:#fff; }
+
+/* ── BOARD ── */
+.board { display:grid; grid-template-columns:repeat(5,1fr); min-height:calc(100vh - 56px); }
+
+/* ── COLUMN ── */
+.col { display:flex; flex-direction:column; border-right:1px solid var(--border); }
+.col:last-child { border-right:none; }
+.col-header { padding:17px 15px 11px; border-bottom:3px solid var(--col-accent); background:var(--col-bg); position:sticky; top:56px; z-index:10; }
+.col-icon  { font-size:1.25rem; margin-bottom:4px; }
+.col-title { font-family:'Instrument Serif',serif; font-size:1.08rem; color:var(--col-heading); margin-bottom:3px; }
+.col-hint  { font-size:0.69rem; color:var(--ink-soft); font-style:italic; line-height:1.4; }
+.col-count { display:inline-block; margin-top:7px; background:var(--col-tag); color:var(--col-accent); font-size:0.67rem; font-weight:600; letter-spacing:0.04em; padding:2px 8px; border-radius:20px; }
+
+.col-problem  { --col-bg:var(--problem);  --col-accent:var(--problem-b);  --col-heading:var(--problem-h);  --col-tag:var(--problem-tag); }
+.col-solution { --col-bg:var(--solution); --col-accent:var(--solution-b); --col-heading:var(--solution-h); --col-tag:var(--solution-tag); }
+.col-effort   { --col-bg:var(--effort);   --col-accent:var(--effort-b);   --col-heading:var(--effort-h);   --col-tag:var(--effort-tag); }
+.col-cost     { --col-bg:var(--cost);     --col-accent:var(--cost-b);     --col-heading:var(--cost-h);     --col-tag:var(--cost-tag); }
+.col-risk     { --col-bg:var(--risk);     --col-accent:var(--risk-b);     --col-heading:var(--risk-h);     --col-tag:var(--risk-tag); }
+
+/* ── CARDS ── */
+.cards { flex:1; padding:11px 9px; display:flex; flex-direction:column; gap:9px; overflow-y:auto; min-height:100px; }
+.card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:9px 11px 7px; box-shadow:0 1px 4px rgba(0,0,0,0.05); animation:cardIn 0.18s ease; transition:box-shadow 0.15s,opacity 0.15s; }
+.card:hover { box-shadow:0 3px 12px rgba(0,0,0,0.1); }
+@keyframes cardIn { from{opacity:0;transform:translateY(5px)} to{opacity:1;transform:translateY(0)} }
+.card.dragging { opacity:0.3 !important; box-shadow:none !important; }
+
+.drag-handle { display:flex; align-items:center; gap:6px; margin-bottom:5px; cursor:grab; user-select:none; }
+.drag-handle:active { cursor:grabbing; }
+.drag-dots { display:grid; grid-template-columns:repeat(2,4px); gap:3px; padding:1px; opacity:0.18; transition:opacity 0.15s; }
+.card:hover .drag-dots { opacity:0.48; }
+.drag-dots span { width:4px; height:4px; border-radius:50%; background:var(--ink); display:block; }
+.card-bar { flex:1; height:3px; border-radius:2px; background:var(--col-accent); }
+
+.card-text { width:100%; border:none; outline:none; resize:none; font-family:'DM Sans',sans-serif; font-size:0.83rem; color:var(--ink); line-height:1.5; background:transparent; min-height:46px; }
+.card-footer { display:flex; align-items:center; justify-content:space-between; margin-top:5px; }
+.card-author { width:19px; height:19px; border-radius:50%; font-size:0.62rem; font-weight:700; color:#fff; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+.card-delete { background:none; border:none; cursor:pointer; color:var(--ink-faint); font-size:0.7rem; padding:2px 4px; border-radius:4px; transition:color 0.12s,background 0.12s; }
+.card-delete:hover { color:#C93030; background:#FFF0F0; }
+
+.drop-indicator { height:3px; border-radius:2px; background:var(--col-accent); margin:0 4px; flex-shrink:0; }
+.drag-over-empty { outline:2px dashed var(--col-accent); outline-offset:-4px; border-radius:8px; background:var(--col-bg); }
+
+.add-btn { margin:0 9px 13px; padding:8px 0; background:transparent; border:1.5px dashed var(--col-accent); border-radius:8px; color:var(--col-accent); font-size:0.79rem; font-family:'DM Sans',sans-serif; font-weight:500; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:5px; transition:background 0.15s,opacity 0.15s; opacity:0.65; }
+.add-btn:hover { background:var(--col-tag); opacity:1; }
+
+.empty-state { text-align:center; padding:22px 10px; color:var(--ink-faint); font-size:0.74rem; font-style:italic; line-height:1.6; flex:1; display:flex; align-items:center; justify-content:center; }
+
+@media (max-width:900px) { .board{grid-template-columns:1fr 1fr;} .col{border-right:none;border-bottom:1px solid var(--border);} .col-header{position:relative;top:0;} }
+@media (max-width:560px) { .board{grid-template-columns:1fr;} header{padding:11px 14px;flex-wrap:wrap;gap:8px;} }
+</style>
+</head>
+<body>
+
+<!-- SETUP -->
+<div id="setup-overlay">
+  <div class="setup-box">
+    <h1>One-time Firebase setup</h1>
+    <p class="setup-sub">This board syncs live across all devices using Firebase Realtime Database — free tier is more than enough. Takes about 2 minutes to set up.</p>
+    <ol class="setup-steps">
+      <li>Go to <a href="https://console.firebase.google.com" target="_blank">console.firebase.google.com</a> and create a new project (any name, analytics optional).</li>
+      <li>In the left sidebar → <strong>Build → Realtime Database</strong> → <strong>Create database</strong> → pick a region → <strong>Start in test mode</strong> → Enable.</li>
+      <li>Click the ⚙️ gear → <strong>Project settings</strong> → scroll to <em>Your apps</em> → click the <code>&lt;/&gt;</code> Web icon → register your app → copy the <code>firebaseConfig</code> block.</li>
+      <li>Open this HTML file in any text editor, find <code>FIREBASE_CONFIG</code> near the top, and paste your values in to replace the <code>PASTE_YOUR_..._HERE</code> placeholders.</li>
+      <li>Save and open the file in a browser — done! Share the file with teammates so they can open it too.</li>
+    </ol>
+    <div class="setup-code">
+      const FIREBASE_CONFIG = {<br>
+      &nbsp;&nbsp;apiKey: "AIzaSy...",<br>
+      &nbsp;&nbsp;authDomain: "your-app.firebaseapp.com",<br>
+      &nbsp;&nbsp;databaseURL: "https://your-app-default-rtdb.firebaseio.com",<br>
+      &nbsp;&nbsp;projectId: "your-app",<br>
+      &nbsp;&nbsp;...<br>
+      };
+    </div>
+    <p class="setup-note">Once configured, anyone who opens this file while connected to the internet will see and edit the same live board in real time.</p>
+  </div>
+</div>
+
+<!-- APP -->
+<div id="app">
+  <header>
+    <div class="header-left">
+      <span class="header-title">Team Brainstorm</span>
+      <span class="header-subtitle">Live Board</span>
+    </div>
+    <div class="header-right">
+      <div class="live-badge"><div class="live-pulse"></div><span class="live-text">LIVE</span></div>
+      <span class="session-label">Topic</span>
+      <input id="session-input" type="text" placeholder="What are we solving today?" />
+      <div id="user-dot" title="You (your colour)"></div>
+      <button class="btn-clear" onclick="clearAll()">Clear board</button>
+    </div>
+  </header>
+
+  <div class="board">
+    <div class="col col-problem">
+      <div class="col-header">
+        <div class="col-icon">🔍</div>
+        <div class="col-title">Problem</div>
+        <div class="col-hint">What's going wrong? Who's affected?</div>
+        <div class="col-count" id="count-problem">0 cards</div>
+      </div>
+      <div class="cards" id="cards-problem"></div>
+      <button class="add-btn" onclick="addCard('problem')"><span>+</span> Add idea</button>
+    </div>
+    <div class="col col-solution">
+      <div class="col-header">
+        <div class="col-icon">💡</div>
+        <div class="col-title">Solutions</div>
+        <div class="col-hint">Any idea is a good idea right now.</div>
+        <div class="col-count" id="count-solution">0 cards</div>
+      </div>
+      <div class="cards" id="cards-solution"></div>
+      <button class="add-btn" onclick="addCard('solution')"><span>+</span> Add idea</button>
+    </div>
+    <div class="col col-effort">
+      <div class="col-header">
+        <div class="col-icon">⚙️</div>
+        <div class="col-title">Effort</div>
+        <div class="col-hint">Time, people, and complexity to do it.</div>
+        <div class="col-count" id="count-effort">0 cards</div>
+      </div>
+      <div class="cards" id="cards-effort"></div>
+      <button class="add-btn" onclick="addCard('effort')"><span>+</span> Add idea</button>
+    </div>
+    <div class="col col-cost">
+      <div class="col-header">
+        <div class="col-icon">💰</div>
+        <div class="col-title">Cost</div>
+        <div class="col-hint">Money, resources, or opportunity cost.</div>
+        <div class="col-count" id="count-cost">0 cards</div>
+      </div>
+      <div class="cards" id="cards-cost"></div>
+      <button class="add-btn" onclick="addCard('cost')"><span>+</span> Add idea</button>
+    </div>
+    <div class="col col-risk">
+      <div class="col-header">
+        <div class="col-icon">⚠️</div>
+        <div class="col-title">Risks</div>
+        <div class="col-hint">What could go wrong or block us?</div>
+        <div class="col-count" id="count-risk">0 cards</div>
+      </div>
+      <div class="cards" id="cards-risk"></div>
+      <button class="add-btn" onclick="addCard('risk')"><span>+</span> Add idea</button>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>
